@@ -1,0 +1,12 @@
+format foundation.package/v1
+name compress
+version 0.1.0
+language 1
+fcs strict
+source src
+test_source tests
+native_source native/compress.c target linux
+native_link lzma target linux
+native_link zstd target linux
+native_link bz2 target linux
+foreign c compress-native 0.1.0 path native abi c/v1

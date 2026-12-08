@@ -1,0 +1,143 @@
+package compress
+
+import std.bytes
+import std.fs
+
+fn file(name String) own bytes.Bytes {
+    const read = fs.ReadBytesSync("testdata/" + name, 16777216) else {
+        return bytes.FromText("")
+    }
+    read
+}
+
+fn same(left bytes.Bytes, right bytes.Bytes) bool {
+    bytes.ConstantTimeEqual(left, right)
+}
+
+fn whole(format Format, name String, expected String) bool {
+    const made = Decompress(format, file(name), 16777216) else {
+        return false
+    }
+    same(made, file(expected))
+}
+
+fn corrupt(format Format, name String) bool {
+    match Decompress(format, file(name), 16777216) {
+        Ok(made): false
+        Err(error): match error {
+            Corrupt: true
+            _: false
+        }
+    }
+}
+
+test "each format reads what its own tool wrote" {
+    expect(whole(.Xz, "plain.xz", "plain.txt"))
+    expect(whole(.Xz, "long.xz", "long.txt"))
+    expect(whole(.Zstd, "plain.zst", "plain.txt"))
+    expect(whole(.Zstd, "long.zst", "long.txt"))
+    expect(whole(.Bzip2, "plain.bz2", "plain.txt"))
+    expect(whole(.Bzip2, "long.bz2", "long.txt"))
+}
+
+test "streams that follow one another read as one" {
+    const twice = bytes.FromText("hello foundation\nhello foundation\n")
+    const xz = Decompress(.Xz, file("twice.xz"), 1024) else {
+        expect(false)
+        return
+    }
+    expect(same(xz, twice))
+    const zstd = Decompress(.Zstd, file("twice.zst"), 1024) else {
+        expect(false)
+        return
+    }
+    expect(same(zstd, twice))
+    const bzip2 = Decompress(.Bzip2, file("twice.bz2"), 1024) else {
+        expect(false)
+        return
+    }
+    expect(same(bzip2, twice))
+}
+
+test "a stream cut short is corrupt" {
+    expect(corrupt(.Xz, "cut.xz"))
+    expect(corrupt(.Zstd, "cut.zst"))
+    expect(corrupt(.Bzip2, "cut.bz2"))
+    expect(corrupt(.Xz, "plain.txt"))
+}
+
+test "the limit refuses a stream that makes more" {
+    match Decompress(.Xz, file("long.xz"), 1000) {
+        Ok(made): expect(false)
+        Err(error): match error {
+            TooLarge: expect(true)
+            _: expect(false)
+        }
+    }
+    const exact = Decompress(.Zstd, file("plain.zst"), 17) else {
+        expect(false)
+        return
+    }
+    expect(same(exact, file("plain.txt")))
+}
+
+test "a stream fed a byte at a time reads the same" {
+    const data = file("long.xz")
+    const size = data.Len() else {
+        expect(false)
+        return
+    }
+    const started = NewDecompressor(.Xz, 0) else {
+        expect(false)
+        return
+    }
+    var stream = started
+    const sized = bytes.NewBuilder(80000) else {
+        expect(false)
+        return
+    }
+    var out = sized
+    var index u64 = 0
+    while index < size {
+        const piece = data.Slice(index, index + 1) else {
+            expect(false)
+            return
+        }
+        const made = stream.Feed(piece) else {
+            expect(false)
+            return
+        }
+        out.Write(made) else {
+            expect(false)
+            return
+        }
+        index += 1
+    }
+    const tail = stream.Finish() else {
+        expect(false)
+        return
+    }
+    out.Write(tail) else {
+        expect(false)
+        return
+    }
+    const all = out.Finish() else {
+        expect(false)
+        return
+    }
+    expect(same(all, file("long.txt")))
+}
+
+fn formatNamed(name String) i32 {
+    match FormatOf(name) {
+        Some(format): formatCode(format)
+        None: 0 - 1
+    }
+}
+
+test "extensions name their formats" {
+    expect(formatNamed("data.tar.xz") == 0)
+    expect(formatNamed("data.tar.zst") == 1)
+    expect(formatNamed("data.tar.bz2") == 2)
+    expect(formatNamed("data.tar.gz") == 0 - 1)
+}

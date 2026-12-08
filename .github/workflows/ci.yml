@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - name: Install the compiler and the libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev liblzma-dev libzstd-dev libbz2-dev tar xz-utils git
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Foundation SDK
+        uses: mirkobrombin/setup-foundation@b5c53478b1353a7138d07eb72bd785d2f309b5d3
+        with:
+          foundation-version: 1.2.1
+
+      - name: Checkout Foundation Build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: mirkobrombin/foundation-build
+          ref: ee67004c81394a2da46616a199ea145635c2deac
+          path: foundation-build
+          persist-credentials: false
+
+      - name: Build Foundation Build
+        run: |
+          foundationc build foundation-build -o "$RUNNER_TEMP/foundation"
+          rm -rf foundation-build
+
+      - name: Verify source
+        run: |
+          "$RUNNER_TEMP/foundation" check .
+          foundationc imports --check .
+          foundationc format --check .
+          foundationc lint .
+          "$RUNNER_TEMP/foundation" test .

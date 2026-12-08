@@ -1,0 +1,194 @@
+package compress
+
+import std.bytes
+import std.text
+
+extern c fn bufferNative(size u64) *u8 as compress_buffer
+extern c fn releaseNative(buffer *u8) void as compress_release
+extern c fn openNative(format i32, limit u64, &handle u64) i32 as compress_open
+extern c fn closeNative(handle u64) void as compress_close
+extern c fn pushNative(
+    handle u64,
+    data *const u8,
+    size u64,
+    finish i32
+) i32 as compress_push
+extern c fn pendingNative(handle u64) u64 as compress_pending
+extern c fn endedNative(handle u64) i32 as compress_ended
+extern c fn takeNative(handle u64, out *u8) void as compress_take
+
+// The formats a stream can be in.
+enum Format {
+    // The .xz container of LZMA2 data. Streams that follow one another
+    // read as one, as `xz -d` reads them.
+    Xz
+    // Zstandard frames, one after another.
+    Zstd
+    // bzip2 streams, one after another.
+    Bzip2
+}
+
+// Tells why a stream could not be made or read.
+enum Error {
+    // An argument is out of range.
+    Invalid
+    // The stream is damaged, or ends before it should.
+    Corrupt
+    // The output would pass the limit asked for.
+    TooLarge
+    // The library failed, as when memory runs out.
+    Failed
+}
+
+// Says in words what went wrong.
+fn Describe(error Error) String {
+    match error {
+        Invalid: "invalid argument"
+        Corrupt: "compress: corrupt input"
+        TooLarge: "compress: output too large"
+        Failed: "compress: the library failed"
+    }
+}
+
+// Picks the format a file name's extension names: .xz, .txz, .zst,
+// .tzst, .bz2 or .tbz2.
+fn FormatOf(name String) Option<Format> {
+    if named(name, ".xz", ".txz") return .Some(.Xz)
+    if named(name, ".zst", ".tzst") return .Some(.Zstd)
+    if named(name, ".bz2", ".tbz2") return .Some(.Bzip2)
+    .None
+}
+
+fn named(name String, short String, long String) bool {
+    text.EndsWith(name, short) || text.EndsWith(name, long)
+}
+
+fn errorOf(code i32) Error {
+    if code == 1 return .Invalid
+    if code == 2 return .Corrupt
+    if code == 3 return .TooLarge
+    .Failed
+}
+
+fn formatCode(format Format) i32 {
+    match format {
+        Xz: 0
+        Zstd: 1
+        Bzip2: 2
+    }
+}
+
+fn opened(format Format, limit u64) Result<u64, Error> {
+    var handle u64 = 0
+    const code = openNative(formatCode(format), limit, &handle)
+    if code != 0 return .Err(errorOf(code))
+    .Ok(handle)
+}
+
+fn push(
+    handle u64,
+    data bytes.Bytes,
+    finish bool
+) Result<own bytes.Bytes, Error> {
+    const size = data.Len() else {
+        return .Err(.Invalid)
+    }
+    var finishing = 0
+    if finish {
+        finishing = 1
+    }
+    var code i32 = 1
+    // SAFETY: `source` holds `size` bytes until it is released here.
+    unsafe {
+        const source = bufferNative(size)
+        const filled = data.CopyToRaw(source, size)
+        match filled {
+            Ok: {
+                code = pushNative(handle, source, size, finishing)
+            }
+            Err(error): {}
+        }
+        releaseNative(source)
+    }
+    if code != 0 return .Err(errorOf(code))
+    taken(handle)
+}
+
+fn taken(handle u64) Result<own bytes.Bytes, Error> {
+    const size = pendingNative(handle)
+    // SAFETY: `target` holds `size` bytes until it is released here.
+    unsafe {
+        const target = bufferNative(size)
+        takeNative(handle, target)
+        const copied = bytes.CopyFromRaw(target, size)
+        releaseNative(target)
+        const value = copied else {
+            return .Err(.Failed)
+        }
+        return .Ok(value)
+    }
+    .Err(.Failed)
+}
+
+// Decompresses a whole stream, refusing one that would make more than
+// `limit` bytes or that stops before its end.
+fn Decompress(
+    format Format,
+    data bytes.Bytes,
+    limit u64
+) Result<own bytes.Bytes, Error> {
+    if limit == 0 return .Err(.Invalid)
+    const handle = opened(format, limit) else error {
+        return .Err(error)
+    }
+    const out = push(handle, data, true)
+    const ended = endedNative(handle) != 0
+    closeNative(handle)
+    const made = out else error {
+        return .Err(error)
+    }
+    if !ended return .Err(.Corrupt)
+    .Ok(made)
+}
+
+// A stream being decompressed a piece at a time.
+struct Decompressor {
+    handle u64
+
+    // Takes the next piece of the stream and returns what it decompressed
+    // to.
+    fn Feed(&self, data bytes.Bytes) Result<own bytes.Bytes, Error> {
+        if self.handle == 0 return .Err(.Invalid)
+        push(self.handle, data, false)
+    }
+
+    // Says no more pieces will come and returns the last of the output.
+    // A stream that did not reach its end is `Corrupt`.
+    fn Finish(&self) Result<own bytes.Bytes, Error> {
+        if self.handle == 0 return .Err(.Invalid)
+        const out = push(self.handle, bytes.FromText(""), true)
+        const ended = endedNative(self.handle) != 0
+        closeNative(self.handle)
+        self.handle = 0
+        const made = out else error {
+            return .Err(error)
+        }
+        if !ended return .Err(.Corrupt)
+        .Ok(made)
+    }
+
+    fn drop(&self) void {
+        if self.handle == 0 return
+        closeNative(self.handle)
+        self.handle = 0
+    }
+}
+
+// Starts a stream to decompress. With a `limit` other than 0, the
+// stream fails once it would make more bytes than that in all.
+fn NewDecompressor(format Format, limit u64) Result<own Decompressor, Error> {
+    const handle = opened(format, limit) else error {
+        return .Err(error)
+    }
+    .Ok(own Decompressor { handle = handle })
+}

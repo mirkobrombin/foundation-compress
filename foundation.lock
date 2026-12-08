@@ -1,0 +1,4 @@
+format foundation.lock/v1
+root compress 0.1.0
+target linux
+foreign c compress-native 0.1.0 path native abi c/v1 sha256:597125d51e430996539e9f0ec8d049013f5c744f38729a5e6eba1cd8bbc586c7
